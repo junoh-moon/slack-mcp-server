@@ -9,7 +9,6 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/slack-go/slack"
-	slackGoUtil "github.com/takara2314/slack-go-util"
 )
 
 var messageTimestampPattern = regexp.MustCompile(`^[0-9]+\.[0-9]{6}$`)
@@ -72,7 +71,7 @@ func (ch *ConversationsHandler) ConversationsUpdateMessageHandler(ctx context.Co
 		options = append(options, slack.MsgOptionAsUser(true))
 	}
 	if contentType == "text/markdown" {
-		blocks, err := slackGoUtil.ConvertMarkdownTextToBlocks(text)
+		blocks, err := markdownToBlocks(text)
 		if err == nil && len(blocks) > 0 {
 			options = append(options, slack.MsgOptionBlocks(blocks...))
 		} else {
