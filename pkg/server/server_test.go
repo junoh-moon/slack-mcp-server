@@ -91,6 +91,43 @@ func TestShouldAddTool_SingleToolEnabled(t *testing.T) {
 	}
 }
 
+func TestValidToolNames(t *testing.T) {
+	t.Run("ValidToolNames contains all expected tools", func(t *testing.T) {
+		expectedTools := map[string]bool{
+			ToolConversationsHistory:        true,
+			ToolConversationsReplies:        true,
+			ToolConversationsAddMessage:     true,
+			ToolConversationsUpdateMessage:  true,
+			ToolConversationsDeleteMessage:  true,
+			ToolReactionsAdd:                true,
+			ToolReactionsRemove:             true,
+			ToolAttachmentGetData:           true,
+			ToolConversationsSearchMessages: true,
+			ToolConversationsUnreads:        true,
+			ToolConversationsMark:           true,
+			ToolConversationsLeave:          true,
+			ToolConversationsJoin:           true,
+			ToolChannelsList:                true,
+			ToolChannelsMe:                  true,
+			ToolUsergroupsList:              true,
+			ToolUsergroupsMe:                true,
+			ToolUsergroupsCreate:            true,
+			ToolUsergroupsUpdate:            true,
+			ToolUsergroupsUsersUpdate:       true,
+			ToolUsersSearch:                 true,
+			ToolSavedList:                   true,
+			ToolSavedUpdate:                 true,
+			ToolSavedClearCompleted:         true,
+		}
+
+		assert.Equal(t, len(expectedTools), len(ValidToolNames), "ValidToolNames should have %d tools", len(expectedTools))
+
+		for _, tool := range ValidToolNames {
+			assert.True(t, expectedTools[tool], "unexpected tool in ValidToolNames: %s", tool)
+		}
+	})
+}
+
 func TestValidateEnabledTools(t *testing.T) {
 	t.Run("empty list is valid", func(t *testing.T) {
 		err := ValidateEnabledTools([]string{})
