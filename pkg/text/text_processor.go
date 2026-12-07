@@ -47,6 +47,13 @@ func AttachmentToText(att slack.Attachment) string {
 		}
 	}
 
+	// Alerting bots such as Grafana carry their panel snapshot here.
+	if att.ImageURL != "" {
+		parts = append(parts, fmt.Sprintf("Image: %s", att.ImageURL))
+	} else if att.ThumbURL != "" {
+		parts = append(parts, fmt.Sprintf("Image: %s", att.ThumbURL))
+	}
+
 	if att.Footer != "" {
 		ts, _ := TimestampToIsoRFC3339(string(att.Ts) + ".000000")
 
@@ -100,10 +107,53 @@ func BlocksToText(blocks slack.Blocks) string {
 					parts = append(parts, txt.Text)
 				}
 			}
+		case *slack.TableBlock:
+			if t := tableBlockToText(b); t != "" {
+				parts = append(parts, t)
+			}
+		case *slack.ImageBlock:
+			if t := imageBlockToText(b); t != "" {
+				parts = append(parts, t)
+			}
 		}
 	}
 
 	return strings.Join(parts, " ")
+}
+
+// tableBlockToText renders a table block as pipe-separated rows, one per line.
+func tableBlockToText(b *slack.TableBlock) string {
+	cellText := strings.NewReplacer("|", `\|`, "\r", " ", "\n", " ")
+
+	var rows []string
+	for _, row := range b.Rows {
+		cells := make([]string, len(row))
+		for i, cell := range row {
+			if cell != nil {
+				cells[i] = cellText.Replace(richTextBlockToText(cell))
+			}
+		}
+		rows = append(rows, "| "+strings.Join(cells, " | ")+" |")
+	}
+
+	return strings.Join(rows, "\n")
+}
+
+func imageBlockToText(b *slack.ImageBlock) string {
+	url := b.ImageURL
+	if url == "" && b.SlackFile != nil {
+		url = b.SlackFile.URL
+		if url == "" && b.SlackFile.ID != "" {
+			url = "slack file " + b.SlackFile.ID
+		}
+	}
+	if url == "" {
+		return ""
+	}
+	if b.AltText != "" {
+		return fmt.Sprintf("Image: %s (%s)", b.AltText, url)
+	}
+	return fmt.Sprintf("Image: %s", url)
 }
 
 // MessageText returns the readable text of a message. When msgText is empty
