@@ -56,7 +56,10 @@ const (
 	maxTableChars = 10000
 )
 
-var tableDelimiterRe = regexp.MustCompile(`^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$`)
+var (
+	tableDelimiterRe = regexp.MustCompile(`^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$`)
+	codeFenceRe      = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})(.*)$")
+)
 
 // markdownToBlocks converts markdown to blocks like slack-go-util does, and
 // turns the first GFM table, which slack-go-util leaves as a paragraph of
@@ -92,15 +95,24 @@ func markdownToBlocks(markdown string) ([]slack.Block, error) {
 // no table or it exceeds Slack's limits.
 func extractFirstTable(markdown string) (before string, table slack.Block, after string, ok bool) {
 	lines := strings.Split(markdown, "\n")
-	inFence := false
+	fence := "" // marker of the open code fence, if any
 	for i := 0; i+1 < len(lines); i++ {
-		trimmed := strings.TrimSpace(lines[i])
-		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
-			inFence = !inFence
-			continue
+		if m := codeFenceRe.FindStringSubmatch(lines[i]); m != nil {
+			marker, info := m[1], strings.TrimSpace(m[2])
+			switch {
+			case fence == "" && !(marker[0] == '`' && strings.Contains(info, "`")):
+				fence = marker
+				continue
+			case fence != "" && marker[0] == fence[0] && len(marker) >= len(fence) && info == "":
+				fence = ""
+				continue
+			}
 		}
-		if inFence || !strings.Contains(lines[i], "|") ||
-			!strings.Contains(lines[i+1], "|") || !tableDelimiterRe.MatchString(lines[i+1]) {
+		// An indented table belongs to a list item or code; splitting the
+		// markdown around it would break the list, so it stays text.
+		if fence != "" || strings.HasPrefix(lines[i], "  ") || strings.HasPrefix(lines[i], "\t") ||
+			!strings.Contains(lines[i], "|") || !strings.Contains(lines[i+1], "|") ||
+			!tableDelimiterRe.MatchString(lines[i+1]) {
 			continue
 		}
 
@@ -131,7 +143,8 @@ func extractFirstTable(markdown string) (before string, table slack.Block, after
 	return "", nil, "", false
 }
 
-// splitTableRow splits a GFM table row on pipes that are not escaped as \|.
+// splitTableRow splits a GFM table row on pipes that are neither escaped as \|
+// nor inside Slack syntax such as <https://x|label> or <@U123|name>.
 func splitTableRow(line string) []string {
 	s := strings.TrimSpace(line)
 	s = strings.TrimPrefix(s, "|")
@@ -141,12 +154,19 @@ func splitTableRow(line string) []string {
 
 	var cells []string
 	var cell strings.Builder
+	inSlackToken := false
 	for i := 0; i < len(s); i++ {
 		switch {
+		case s[i] == '<' && slackTokenStartRe.MatchString(s[i:]):
+			inSlackToken = true
+			cell.WriteByte('<')
+		case s[i] == '>' && inSlackToken:
+			inSlackToken = false
+			cell.WriteByte('>')
 		case s[i] == '\\' && i+1 < len(s) && s[i+1] == '|':
 			cell.WriteByte('|')
 			i++
-		case s[i] == '|':
+		case s[i] == '|' && !inSlackToken:
 			cells = append(cells, strings.TrimSpace(cell.String()))
 			cell.Reset()
 		default:
@@ -184,10 +204,14 @@ type richSectionJSON struct {
 }
 
 type richInlineJSON struct {
-	Type  string         `json:"type"`
-	Text  string         `json:"text,omitempty"`
-	URL   string         `json:"url,omitempty"`
-	Style *richStyleJSON `json:"style,omitempty"`
+	Type        string         `json:"type"`
+	Text        string         `json:"text,omitempty"`
+	URL         string         `json:"url,omitempty"`
+	UserID      string         `json:"user_id,omitempty"`
+	ChannelID   string         `json:"channel_id,omitempty"`
+	UsergroupID string         `json:"usergroup_id,omitempty"`
+	Range       string         `json:"range,omitempty"`
+	Style       *richStyleJSON `json:"style,omitempty"`
 }
 
 type richStyleJSON struct {
@@ -244,10 +268,24 @@ func tableBlock(rows [][]string, delimiters []string) (slack.Block, error) {
 	return rawBlock{blockType: slack.MBTTable, raw: raw}, nil
 }
 
-var inlineMarkdownRe = regexp.MustCompile("`([^`]+)`|\\*\\*([^*]+)\\*\\*|\\[([^\\]]+)\\]\\((https?://[^)\\s]+)\\)")
+var (
+	// slackTokenStartRe matches a complete Slack token at the start of a string.
+	slackTokenStartRe = regexp.MustCompile(`^<(?:https?://|mailto:|@|#|!)[^<>]*>`)
 
-// inlineMarkdown converts the inline markdown a table cell typically holds
-// (code spans, bold, links) into rich text elements. Header cells are bold.
+	inlineMarkdownRe = regexp.MustCompile("`(?P<code>[^`]+)`" +
+		`|\*\*(?P<bold>[^*]+)\*\*` +
+		`|\[(?P<mdtext>[^\]]+)\]\((?P<mdurl>https?://[^)\s]+)\)` +
+		`|<(?P<url>(?:https?://|mailto:)[^|>\s]+)(?:\|(?P<label>[^>]+))?>` +
+		`|<@(?P<user>[UW][A-Z0-9]+)(?:\|[^>]*)?>` +
+		`|<#(?P<channel>C[A-Z0-9]+)(?:\|[^>]*)?>` +
+		`|<!subteam\^(?P<usergroup>[A-Z0-9]+)(?:\|[^>]*)?>` +
+		`|<!(?P<broadcast>here|channel|everyone)(?:\|[^>]*)?>`)
+)
+
+// inlineMarkdown converts what a table cell typically holds into rich text
+// elements: code spans, bold, markdown and Slack links, and user, channel,
+// user group and @here mentions, so mentions still notify. Header cells are
+// bold.
 func inlineMarkdown(text string, header bool) []richInlineJSON {
 	style := func(s richStyleJSON) *richStyleJSON {
 		s.Bold = s.Bold || header
@@ -264,16 +302,34 @@ func inlineMarkdown(text string, header bool) []richInlineJSON {
 		}
 	}
 
+	names := inlineMarkdownRe.SubexpNames()
 	last := 0
 	for _, m := range inlineMarkdownRe.FindAllStringSubmatchIndex(text, -1) {
+		group := map[string]string{}
+		for i, name := range names {
+			if name != "" && m[2*i] >= 0 {
+				group[name] = text[m[2*i]:m[2*i+1]]
+			}
+		}
+
 		plain(text[last:m[0]])
 		switch {
-		case m[2] >= 0:
-			out = append(out, richInlineJSON{Type: "text", Text: text[m[2]:m[3]], Style: style(richStyleJSON{Code: true})})
-		case m[4] >= 0:
-			out = append(out, richInlineJSON{Type: "text", Text: text[m[4]:m[5]], Style: style(richStyleJSON{Bold: true})})
-		default:
-			out = append(out, richInlineJSON{Type: "link", Text: text[m[6]:m[7]], URL: text[m[8]:m[9]], Style: style(richStyleJSON{})})
+		case group["code"] != "":
+			out = append(out, richInlineJSON{Type: "text", Text: group["code"], Style: style(richStyleJSON{Code: true})})
+		case group["bold"] != "":
+			out = append(out, richInlineJSON{Type: "text", Text: group["bold"], Style: style(richStyleJSON{Bold: true})})
+		case group["mdurl"] != "":
+			out = append(out, richInlineJSON{Type: "link", Text: group["mdtext"], URL: group["mdurl"], Style: style(richStyleJSON{})})
+		case group["url"] != "":
+			out = append(out, richInlineJSON{Type: "link", Text: group["label"], URL: group["url"], Style: style(richStyleJSON{})})
+		case group["user"] != "":
+			out = append(out, richInlineJSON{Type: "user", UserID: group["user"]})
+		case group["channel"] != "":
+			out = append(out, richInlineJSON{Type: "channel", ChannelID: group["channel"]})
+		case group["usergroup"] != "":
+			out = append(out, richInlineJSON{Type: "usergroup", UsergroupID: group["usergroup"]})
+		case group["broadcast"] != "":
+			out = append(out, richInlineJSON{Type: "broadcast", Range: group["broadcast"]})
 		}
 		last = m[1]
 	}

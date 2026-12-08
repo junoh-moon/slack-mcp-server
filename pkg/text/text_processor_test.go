@@ -136,7 +136,7 @@ func TestBlocksToText(t *testing.T) {
 					},
 				},
 			},
-			want: "Click here",
+			want: "Click [here](https://example.com)",
 		},
 		{
 			name: "rich text link without display text falls back to URL",

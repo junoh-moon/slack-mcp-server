@@ -47,11 +47,10 @@ func AttachmentToText(att slack.Attachment) string {
 		}
 	}
 
-	// Alerting bots such as Grafana carry their panel snapshot here.
+	// Alerting bots such as Grafana carry their panel snapshot here. Link
+	// previews' thumb_url is left out as noise.
 	if att.ImageURL != "" {
 		parts = append(parts, fmt.Sprintf("Image: %s", att.ImageURL))
-	} else if att.ThumbURL != "" {
-		parts = append(parts, fmt.Sprintf("Image: %s", att.ThumbURL))
 	}
 
 	if att.Footer != "" {
@@ -288,15 +287,28 @@ func richTextSectionToText(section *slack.RichTextSection) string {
 				parts = append(parts, e.Text)
 			}
 		case *slack.RichTextSectionLinkElement:
-			if e.Text != "" {
-				parts = append(parts, e.Text)
+			// A markdown link keeps the URL; ProcessText renders it like
+			// every other link.
+			if e.Text != "" && e.URL != "" && e.Text != e.URL {
+				parts = append(parts, fmt.Sprintf("[%s](%s)", e.Text, e.URL))
 			} else if e.URL != "" {
 				parts = append(parts, e.URL)
+			} else if e.Text != "" {
+				parts = append(parts, e.Text)
 			}
 		case *slack.RichTextSectionBroadcastElement:
 			if e.Range != "" {
 				parts = append(parts, "@"+e.Range)
 			}
+		// Same forms as in message text, so they read alike in both.
+		case *slack.RichTextSectionUserElement:
+			parts = append(parts, "<@"+e.UserID+">")
+		case *slack.RichTextSectionChannelElement:
+			parts = append(parts, "<#"+e.ChannelID+">")
+		case *slack.RichTextSectionUserGroupElement:
+			parts = append(parts, "<!subteam^"+e.UsergroupID+">")
+		case *slack.RichTextSectionEmojiElement:
+			parts = append(parts, ":"+e.Name+":")
 		}
 	}
 

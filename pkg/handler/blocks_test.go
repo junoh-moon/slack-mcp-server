@@ -3,6 +3,7 @@ package handler
 import (
 	"bytes"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -128,11 +129,13 @@ func TestMarkdownToBlocksTable(t *testing.T) {
 
 func TestMarkdownToBlocksWithoutNativeTable(t *testing.T) {
 	tests := map[string]string{
-		"no_table":         "just | a pipe\nand text",
-		"table_in_fence":   "```\n| a | b |\n|---|---|\n| 1 | 2 |\n```",
-		"horizontal_rule":  "above\n---\nbelow",
-		"column_mismatch":  "| a | b |\n|---|\n| 1 | 2 |",
-		"too_many_columns": "|" + strings.Repeat(" c |", 21) + "\n|" + strings.Repeat("---|", 21),
+		"no_table":                         "just | a pipe\nand text",
+		"table_in_fence":                   "```\n| a | b |\n|---|---|\n| 1 | 2 |\n```",
+		"horizontal_rule":                  "above\n---\nbelow",
+		"column_mismatch":                  "| a | b |\n|---|\n| 1 | 2 |",
+		"too_many_columns":                 "|" + strings.Repeat(" c |", 21) + "\n|" + strings.Repeat("---|", 21),
+		"table_in_list":                    "1. step\n\n   | a | b |\n   |---|---|\n   | 1 | 2 |\n\n2. next",
+		"tilde_line_inside_backtick_fence": "```go\n~~~\n| a | b |\n|---|---|\n| 1 | 2 |\n```",
 	}
 	for name, md := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -179,5 +182,61 @@ func TestMarkdownToBlocksRowLimitFallsBack(t *testing.T) {
 		if b.BlockType() == slack.MBTTable {
 			t.Fatal("a table over the row limit must stay text")
 		}
+	}
+}
+
+func TestMarkdownToBlocksTableAfterInlineCodeFenceLine(t *testing.T) {
+	// "```make build```" is inline code, not a fence opener, so the table
+	// after it must still be converted.
+	md := "```make build```\n\nResults:\n\n| a | b |\n|---|---|\n| 1 | 2 |"
+	blocks, err := markdownToBlocks(md)
+	if err != nil {
+		t.Fatalf("markdownToBlocks: %v", err)
+	}
+	if last := blocks[len(blocks)-1]; last.BlockType() != slack.MBTTable {
+		t.Errorf("last block is %s, want table", last.BlockType())
+	}
+}
+
+func TestTableCellSlackSyntax(t *testing.T) {
+	row := splitTableRow("| <https://github.com/x/pull/1|#1> | <@U012ABC> <!subteam^S08|team> | a < b |")
+	if len(row) != 3 {
+		t.Fatalf("splitTableRow() = %q, want 3 cells", row)
+	}
+
+	got, err := json.Marshal([]any{inlineMarkdown(row[0], false), inlineMarkdown(row[1], false), inlineMarkdown(row[2], false)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `[[{"type":"link","text":"#1","url":"https://github.com/x/pull/1"}],` +
+		`[{"type":"user","user_id":"U012ABC"},{"type":"text","text":" "},{"type":"usergroup","usergroup_id":"S08"}],` +
+		`[{"type":"text","text":"a < b"}]]`
+	assertSameJSON(t, got, want)
+}
+
+// assertSameJSON compares decoded values, so escaping such as < for <
+// does not matter.
+func assertSameJSON(t *testing.T, got []byte, want string) {
+	t.Helper()
+	var g, w any
+	if err := json.Unmarshal(got, &g); err != nil {
+		t.Fatalf("decode got: %v", err)
+	}
+	if err := json.Unmarshal([]byte(want), &w); err != nil {
+		t.Fatalf("decode want: %v", err)
+	}
+	if !reflect.DeepEqual(g, w) {
+		t.Errorf("JSON =\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestTableCellMentionsAreNotStyledInHeader(t *testing.T) {
+	got, err := json.Marshal(inlineMarkdown("<!here> owner", true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `[{"type":"broadcast","range":"here"},{"type":"text","text":" owner","style":{"bold":true}}]`
+	if string(got) != want {
+		t.Errorf("header cell = %s, want %s", got, want)
 	}
 }

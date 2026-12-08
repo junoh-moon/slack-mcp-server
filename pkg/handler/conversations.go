@@ -1857,7 +1857,11 @@ func (ch *ConversationsHandler) parseParamsToolAddMessage(ctx context.Context, r
 				ch.logger.Error("Failed to parse blocks JSON", zap.Error(err))
 				return nil, fmt.Errorf("blocks must be valid Slack Block Kit JSON: %w", err)
 			}
-			blocks = parsed
+			// An empty array means no blocks, as some clients send for an
+			// unset optional argument.
+			if len(parsed) > 0 {
+				blocks = parsed
+			}
 		}
 	}
 

@@ -23,10 +23,12 @@ func TestBlocksToTextTable(t *testing.T) {
 		[{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"api"}]}]},
 		 null],
 		[{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"a|b\nc"}]}]},
-		 {"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"ok"}]}]}]
+		 {"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"ok"}]}]}],
+		[{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"user","user_id":"U012"},{"type":"text","text":" "},{"type":"emoji","name":"fire"}]}]},
+		 {"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"link","url":"https://example.com/pr/1","text":"PR"},{"type":"text","text":" "},{"type":"channel","channel_id":"C034"},{"type":"usergroup","usergroup_id":"S08"}]}]}]
 	]}]`)
 
-	want := "| Service | Status |\n| api |  |\n| a\\|b c | ok |"
+	want := "| Service | Status |\n| api |  |\n| a\\|b c | ok |\n| <@U012> :fire: | [PR](https://example.com/pr/1) <#C034><!subteam^S08> |"
 	if got := BlocksToText(blocks); got != want {
 		t.Errorf("BlocksToText() =\n%q\nwant\n%q", got, want)
 	}
@@ -86,9 +88,9 @@ func TestAttachmentToTextImage(t *testing.T) {
 			want: "Title: [FIRING:1] HighCPU; Text: cpu > 90%; Image: https://grafana.example.com/render/panel.png",
 		},
 		{
-			name: "thumbnail_only",
+			name: "link_preview_thumbnail_is_left_out",
 			att:  slack.Attachment{Text: "preview", ThumbURL: "https://example.com/thumb.png"},
-			want: "Text: preview; Image: https://example.com/thumb.png",
+			want: "Text: preview",
 		},
 	}
 	for _, tt := range tests {
