@@ -47,6 +47,12 @@ func AttachmentToText(att slack.Attachment) string {
 		}
 	}
 
+	// Alerting bots such as Grafana carry their panel snapshot here. Link
+	// previews' thumb_url is left out as noise.
+	if att.ImageURL != "" {
+		parts = append(parts, fmt.Sprintf("Image: %s", att.ImageURL))
+	}
+
 	if att.Footer != "" {
 		ts, _ := TimestampToIsoRFC3339(string(att.Ts) + ".000000")
 
@@ -100,10 +106,87 @@ func BlocksToText(blocks slack.Blocks) string {
 					parts = append(parts, txt.Text)
 				}
 			}
+		case *slack.TableBlock:
+			if t := tableBlockToText(b); t != "" {
+				parts = append(parts, t)
+			}
+		case *slack.ImageBlock:
+			if t := imageBlockToText(b); t != "" {
+				parts = append(parts, t)
+			}
 		}
 	}
 
 	return strings.Join(parts, " ")
+}
+
+// tableBlockToText renders a table block as pipe-separated rows, one per line.
+func tableBlockToText(b *slack.TableBlock) string {
+	cellText := strings.NewReplacer("|", `\|`, "\r", " ", "\n", " ")
+
+	var rows []string
+	for _, row := range b.Rows {
+		cells := make([]string, len(row))
+		for i, cell := range row {
+			if cell != nil {
+				cells[i] = cellText.Replace(richTextBlockToText(cell))
+			}
+		}
+		rows = append(rows, "| "+strings.Join(cells, " | ")+" |")
+	}
+
+	return strings.Join(rows, "\n")
+}
+
+func imageBlockToText(b *slack.ImageBlock) string {
+	url := b.ImageURL
+	if url == "" && b.SlackFile != nil {
+		url = b.SlackFile.URL
+		if url == "" && b.SlackFile.ID != "" {
+			url = "slack file " + b.SlackFile.ID
+		}
+	}
+	if url == "" {
+		return ""
+	}
+	if b.AltText != "" {
+		return fmt.Sprintf("Image: %s (%s)", b.AltText, url)
+	}
+	return fmt.Sprintf("Image: %s", url)
+}
+
+// MessageText returns the readable text of a message. When msgText is empty
+// it falls back to the text of all blocks. Otherwise it appends text from
+// non-rich_text blocks that msgText doesn't already contain: bots and
+// integrations often send a short notification fallback in msgText and put
+// the actual content in section/header/context blocks. rich_text blocks are
+// skipped because they mirror msgText for messages typed by users.
+func MessageText(msgText string, blocks slack.Blocks) string {
+	if msgText == "" {
+		return BlocksToText(blocks)
+	}
+
+	var extra []string
+	for _, block := range blocks.BlockSet {
+		if _, ok := block.(*slack.RichTextBlock); ok {
+			continue
+		}
+		blockText := BlocksToText(slack.Blocks{BlockSet: []slack.Block{block}})
+		if blockText != "" && !strings.Contains(msgText, blockText) {
+			extra = append(extra, blockText)
+		}
+	}
+
+	if len(extra) == 0 {
+		return msgText
+	}
+
+	sep := ". "
+	if strings.HasSuffix(msgText, ".") {
+		sep = " "
+	}
+
+	return msgText + sep + strings.Join(extra, " ")
 }
 
 // FilesToText extracts text metadata from email file attachments.
@@ -204,15 +287,28 @@ func richTextSectionToText(section *slack.RichTextSection) string {
 				parts = append(parts, e.Text)
 			}
 		case *slack.RichTextSectionLinkElement:
-			if e.Text != "" {
-				parts = append(parts, e.Text)
+			// A markdown link keeps the URL; ProcessText renders it like
+			// every other link.
+			if e.Text != "" && e.URL != "" && e.Text != e.URL {
+				parts = append(parts, fmt.Sprintf("[%s](%s)", e.Text, e.URL))
 			} else if e.URL != "" {
 				parts = append(parts, e.URL)
+			} else if e.Text != "" {
+				parts = append(parts, e.Text)
 			}
 		case *slack.RichTextSectionBroadcastElement:
 			if e.Range != "" {
 				parts = append(parts, "@"+e.Range)
 			}
+		// Same forms as in message text, so they read alike in both.
+		case *slack.RichTextSectionUserElement:
+			parts = append(parts, "<@"+e.UserID+">")
+		case *slack.RichTextSectionChannelElement:
+			parts = append(parts, "<#"+e.ChannelID+">")
+		case *slack.RichTextSectionUserGroupElement:
+			parts = append(parts, "<!subteam^"+e.UsergroupID+">")
+		case *slack.RichTextSectionEmojiElement:
+			parts = append(parts, ":"+e.Name+":")
 		}
 	}
 

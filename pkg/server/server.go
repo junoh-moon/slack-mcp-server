@@ -28,9 +28,12 @@ const (
 	ToolConversationsHistory        = "conversations_history"
 	ToolConversationsReplies        = "conversations_replies"
 	ToolConversationsAddMessage     = "conversations_add_message"
+	ToolConversationsUpdateMessage  = "conversations_update_message"
+	ToolConversationsDeleteMessage  = "conversations_delete_message"
 	ToolReactionsAdd                = "reactions_add"
 	ToolReactionsRemove             = "reactions_remove"
 	ToolAttachmentGetData           = "attachment_get_data"
+	ToolFileUpload                  = "file_upload"
 	ToolConversationsSearchMessages = "conversations_search_messages"
 	ToolConversationsUnreads        = "conversations_unreads"
 	ToolConversationsMark           = "conversations_mark"
@@ -53,9 +56,12 @@ var ValidToolNames = []string{
 	ToolConversationsHistory,
 	ToolConversationsReplies,
 	ToolConversationsAddMessage,
+	ToolConversationsUpdateMessage,
+	ToolConversationsDeleteMessage,
 	ToolReactionsAdd,
 	ToolReactionsRemove,
 	ToolAttachmentGetData,
+	ToolFileUpload,
 	ToolConversationsSearchMessages,
 	ToolConversationsUnreads,
 	ToolConversationsMark,
@@ -124,7 +130,7 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 		server.WithToolHandlerMiddleware(auth.BuildMiddleware(provider.ServerTransport(), logger)),
 	)
 
-	conversationsHandler := handler.NewConversationsHandler(provider, logger)
+	conversationsHandler := handler.NewConversationsHandler(provider, logger, enabledTools)
 
 	if shouldAddTool(ToolConversationsHistory, enabledTools, "") {
 		s.AddTool(mcp.NewTool(ToolConversationsHistory,
@@ -189,16 +195,38 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 				mcp.Description("Unique identifier of either a thread's parent message or a message in the thread_ts must be the timestamp in format 1234567890.123456 of an existing message with 0 or more replies. Optional, if not provided the message will be added to the channel itself, otherwise it will be added to the thread."),
 			),
 			mcp.WithString("text",
-				mcp.Description("Message text in specified content_type format. Example: 'Hello, world!' for text/plain or '# Hello, world!' for text/markdown."),
+				mcp.Description("Message text in specified content_type format. Example: 'Hello, world!' for text/plain or '# Hello, world!' for text/markdown. In text/markdown the first GFM table (up to 100 rows, 20 columns) is sent as a native Slack table."),
 			),
 			mcp.WithString("content_type",
 				mcp.DefaultString("text/markdown"),
 				mcp.Description("Content type of the message. Default is 'text/markdown'. Allowed values: 'text/markdown', 'text/plain'. Ignored when blocks is provided."),
 			),
 			mcp.WithString("blocks",
-				mcp.Description("Raw Slack Block Kit JSON array for rich message formatting (rich_text lists, code blocks, etc.). When provided, this takes precedence over text/content_type for rendering. The text parameter becomes the notification fallback text."),
+				mcp.Description("Raw Slack Block Kit JSON array for rich message formatting (rich_text lists, code blocks, table blocks with raw_text/raw_number/rich_text cells, etc.), sent to Slack verbatim. Slack requires both value and text in a raw_number cell. When provided, this takes precedence over text/content_type for rendering. The text parameter becomes the notification fallback text."),
 			),
 		), conversationsHandler.ConversationsAddMessageHandler)
+	}
+
+	if shouldAddTool(ToolConversationsUpdateMessage, enabledTools, "SLACK_MCP_UPDATE_MESSAGE_TOOL") {
+		s.AddTool(mcp.NewTool(ToolConversationsUpdateMessage,
+			mcp.WithDescription("Replace the text of an existing message using chat.update. Only messages editable by the authenticated identity can be updated; Slack ownership and workspace policy apply."),
+			mcp.WithTitleAnnotation("Edit Message"),
+			mcp.WithDestructiveHintAnnotation(true),
+			mcp.WithString("channel_id", mcp.Required(), mcp.Description("Channel ID or cached #channel / @username_dm name.")),
+			mcp.WithString("timestamp", mcp.Required(), mcp.Description("Exact timestamp of the message to edit (not its thread parent), in format 1234567890.123456.")),
+			mcp.WithString("text", mcp.Required(), mcp.Description("Replacement message text. Existing blocks are replaced; attachments are unchanged.")),
+			mcp.WithString("content_type", mcp.DefaultString("text/markdown"), mcp.Description("text/markdown or text/plain; defaults to text/markdown.")),
+		), conversationsHandler.ConversationsUpdateMessageHandler)
+	}
+
+	if shouldAddTool(ToolConversationsDeleteMessage, enabledTools, "SLACK_MCP_DELETE_MESSAGE_TOOL") {
+		s.AddTool(mcp.NewTool(ToolConversationsDeleteMessage,
+			mcp.WithDescription("Permanently delete an existing message using chat.delete. Slack ownership and workspace deletion policy apply."),
+			mcp.WithTitleAnnotation("Delete Message"),
+			mcp.WithDestructiveHintAnnotation(true),
+			mcp.WithString("channel_id", mcp.Required(), mcp.Description("Channel ID or cached #channel / @username_dm name.")),
+			mcp.WithString("timestamp", mcp.Required(), mcp.Description("Exact timestamp of the message to delete (not its thread parent), in format 1234567890.123456.")),
+		), conversationsHandler.ConversationsDeleteMessageHandler)
 	}
 
 	if shouldAddTool(ToolReactionsAdd, enabledTools, "SLACK_MCP_REACTION_TOOL") {
@@ -241,7 +269,7 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 
 	if shouldAddTool(ToolAttachmentGetData, enabledTools, "SLACK_MCP_ATTACHMENT_TOOL") {
 		s.AddTool(mcp.NewTool(ToolAttachmentGetData,
-			mcp.WithDescription("Download an attachment's content by file ID. Returns file metadata and content (text files as-is, binary files as base64). Maximum file size is 5MB."),
+			mcp.WithDescription(handler.AttachmentToolDescription()),
 			mcp.WithTitleAnnotation("Get Attachment Data"),
 			mcp.WithReadOnlyHintAnnotation(true),
 			mcp.WithString("file_id",
@@ -249,6 +277,45 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 				mcp.Description("The ID of the attachment to download, in format Fxxxxxxxxxx. Attachment IDs (with filenames) can be found in the AttachmentIDs field of message metadata when FileCount > 0."),
 			),
 		), conversationsHandler.FilesGetHandler)
+	}
+
+	if shouldAddTool(ToolFileUpload, enabledTools, "SLACK_MCP_FILE_UPLOAD_TOOL") {
+		s.AddTool(mcp.NewTool(ToolFileUpload,
+			mcp.WithDescription("Upload a file to a public channel, private channel, or direct message (DM, or IM) conversation, optionally into a thread. Use it to share screenshots and images, logs, CSV/JSON data or code snippets. Provide the content in exactly one of three ways: file_path for a file on disk, content for UTF-8 text, or content_base64 for binary data such as a screenshot."),
+			mcp.WithTitleAnnotation("Upload File"),
+			mcp.WithDestructiveHintAnnotation(true),
+			mcp.WithString("channel_id",
+				mcp.Required(),
+				mcp.Description("ID of the channel in format Cxxxxxxxxxx or its name starting with #... or @... aka #general or @username_dm."),
+			),
+			mcp.WithString("thread_ts",
+				mcp.Description("Unique identifier of a thread's parent message in format 1234567890.123456. Optional, if not provided the file is posted to the channel itself. Never use a reply's ts, always the parent's."),
+			),
+			mcp.WithString("file_path",
+				mcp.Description("Absolute path to a local file to upload, e.g. /home/user/Pictures/screenshot.png. Only paths inside SLACK_MCP_FILE_UPLOAD_PATHS are allowed; when that variable is unset this argument is rejected."),
+			),
+			mcp.WithString("content",
+				mcp.Description("UTF-8 text to upload as a file, e.g. a log excerpt or a code snippet. Requires filename."),
+			),
+			mcp.WithString("content_base64",
+				mcp.Description("Base64-encoded binary content, the way to upload a screenshot or an image without writing it to disk first. Requires filename."),
+			),
+			mcp.WithString("filename",
+				mcp.Description("File name shown in Slack, e.g. 'screenshot.png' or 'build.log'. Required for content and content_base64, defaults to the base name of file_path. Slack derives the mime type from the extension, so an image must keep its .png or .jpg suffix, otherwise it renders as a plain attachment with no preview."),
+			),
+			mcp.WithString("title",
+				mcp.Description("Title of the file in Slack. Defaults to filename."),
+			),
+			mcp.WithString("initial_comment",
+				mcp.Description("Message posted together with the file, this is the caption users see. Supports Slack mrkdwn."),
+			),
+			mcp.WithString("alt_txt",
+				mcp.Description("Accessibility description of an image for screen readers, up to 1000 characters. Recommended for screenshots."),
+			),
+			mcp.WithString("snippet_type",
+				mcp.Description("Syntax highlighting for text snippets, e.g. 'python', 'go', 'yaml'."),
+			),
+		), conversationsHandler.FileUploadHandler)
 	}
 
 	conversationsSearchTool := mcp.NewTool(ToolConversationsSearchMessages,

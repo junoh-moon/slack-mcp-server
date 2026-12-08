@@ -23,7 +23,6 @@ import (
 	"github.com/korotovsky/slack-mcp-server/pkg/text"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/slack-go/slack"
-	slackGoUtil "github.com/takara2314/slack-go-util"
 	"go.uber.org/zap"
 )
 
@@ -131,15 +130,30 @@ type markParams struct {
 	channel string
 	ts      string
 }
-type ConversationsHandler struct {
-	apiProvider *provider.ApiProvider
-	logger      *zap.Logger
+type conversationsProvider interface {
+	IsReady() (bool, error)
+	ServerTransport() string
+	Slack() provider.SlackAPI
+	ProvideUsersMap() *provider.UsersCache
+	ProvideChannelsMaps() *provider.ChannelsCache
+	ForceRefreshChannels(context.Context) error
+	SearchUsers(context.Context, string, int) ([]slack.User, error)
+	PatchUser(context.Context, string) (*slack.User, error)
+	IsOAuth() bool
+	IsBotToken() bool
 }
 
-func NewConversationsHandler(apiProvider *provider.ApiProvider, logger *zap.Logger) *ConversationsHandler {
+type ConversationsHandler struct {
+	apiProvider  conversationsProvider
+	logger       *zap.Logger
+	enabledTools []string
+}
+
+func NewConversationsHandler(apiProvider *provider.ApiProvider, logger *zap.Logger, enabledTools []string) *ConversationsHandler {
 	return &ConversationsHandler{
-		apiProvider: apiProvider,
-		logger:      logger,
+		apiProvider:  apiProvider,
+		logger:       logger,
+		enabledTools: enabledTools,
 	}
 }
 
@@ -237,7 +251,7 @@ func (ch *ConversationsHandler) ConversationsAddMessageHandler(ctx context.Conte
 			options = append(options, slack.MsgOptionDisableMarkdown())
 			options = append(options, slack.MsgOptionText(params.text, false))
 		case "text/markdown":
-			blocks, err := slackGoUtil.ConvertMarkdownTextToBlocks(params.text)
+			blocks, err := markdownToBlocks(params.text)
 			if err != nil {
 				ch.logger.Warn("Markdown parsing error", zap.Error(err))
 				options = append(options, slack.MsgOptionDisableMarkdown())
@@ -435,17 +449,21 @@ func (ch *ConversationsHandler) FilesGetHandler(ctx context.Context, request mcp
 		return nil, err
 	}
 
+	maxBytes, err := AttachmentMaxBytes()
+	if err != nil {
+		return nil, err
+	}
+
 	fileInfo, _, _, err := ch.apiProvider.Slack().GetFileInfoContext(ctx, params.fileID, 0, 0)
 	if err != nil {
 		ch.logger.Error("Slack GetFileInfoContext failed", zap.Error(err))
 		return nil, err
 	}
 
-	if fileInfo.Size > maxFileSizeBytes {
-		return nil, fmt.Errorf("file size %d bytes exceeds maximum allowed size of %d bytes", fileInfo.Size, maxFileSizeBytes)
+	if int64(fileInfo.Size) > maxBytes {
+		return nil, fmt.Errorf("file size %d bytes exceeds maximum allowed size of %d bytes", fileInfo.Size, maxBytes)
 	}
 
-	var buf bytes.Buffer
 	downloadURL := fileInfo.URLPrivateDownload
 	if downloadURL == "" {
 		downloadURL = fileInfo.URLPrivate
@@ -454,7 +472,30 @@ func (ch *ConversationsHandler) FilesGetHandler(ctx context.Context, request mcp
 		return nil, errors.New("file has no downloadable URL")
 	}
 
-	err = ch.apiProvider.Slack().GetFileContext(ctx, downloadURL, &buf)
+	ctx, cancel := context.WithTimeout(ctx, attachmentDownloadTimeout)
+	defer cancel()
+
+	if dir := os.Getenv("SLACK_MCP_ATTACHMENT_DIR"); dir != "" {
+		path, size, err := downloadAttachmentToDir(ctx, ch.apiProvider.Slack(), dir, fileInfo, downloadURL, maxBytes)
+		if err != nil {
+			ch.logger.Error("Attachment download to directory failed", zap.Error(err))
+			return nil, err
+		}
+		result, err := json.Marshal(struct {
+			FileID   string `json:"file_id"`
+			Filename string `json:"filename"`
+			Mimetype string `json:"mimetype"`
+			Size     int64  `json:"size"`
+			Path     string `json:"path"`
+		}{fileInfo.ID, fileInfo.Name, fileInfo.Mimetype, size, path})
+		if err != nil {
+			return nil, err
+		}
+		return mcp.NewToolResultText(string(result)), nil
+	}
+
+	var buf bytes.Buffer
+	err = ch.apiProvider.Slack().GetFileContext(ctx, downloadURL, &limitedWriter{w: &buf, limit: maxBytes})
 	if err != nil {
 		ch.logger.Error("Slack GetFileContext failed", zap.Error(err))
 		return nil, err
@@ -1561,10 +1602,7 @@ func (ch *ConversationsHandler) convertMessagesFromHistory(ctx context.Context, 
 			continue
 		}
 
-		msgText := msg.Text
-		if msgText == "" {
-			msgText = text.BlocksToText(msg.Blocks)
-		}
+		msgText := text.MessageText(msg.Text, msg.Blocks)
 		if msgText == "" {
 			msgText = text.FilesToText(msg.Files)
 		}
@@ -1646,10 +1684,7 @@ func (ch *ConversationsHandler) convertMessagesFromSearch(ctx context.Context, s
 			continue
 		}
 
-		msgText := msg.Text
-		if msgText == "" {
-			msgText = text.BlocksToText(msg.Blocks)
-		}
+		msgText := text.MessageText(msg.Text, msg.Blocks)
 		msgText += text.AttachmentsTo2CSV(msgText, msg.Attachments)
 
 		hasMedia := hasImageBlocks(msg.Blocks)
@@ -1817,12 +1852,16 @@ func (ch *ConversationsHandler) parseParamsToolAddMessage(ctx context.Context, r
 			}
 		}
 		if blocksJSON != nil {
-			var slackBlocks slack.Blocks
-			if err := json.Unmarshal(blocksJSON, &slackBlocks); err != nil {
+			parsed, err := parseRawBlocks(blocksJSON)
+			if err != nil {
 				ch.logger.Error("Failed to parse blocks JSON", zap.Error(err))
 				return nil, fmt.Errorf("blocks must be valid Slack Block Kit JSON: %w", err)
 			}
-			blocks = slackBlocks.BlockSet
+			// An empty array means no blocks, as some clients send for an
+			// unset optional argument.
+			if len(parsed) > 0 {
+				blocks = parsed
+			}
 		}
 	}
 
@@ -2158,7 +2197,7 @@ func getUserInfo(userID string, usersMap map[string]slack.User) (userName, realN
 // it already tried to fetch, so a user that doesn't exist in Slack is only
 // looked up once per batch rather than once per message.
 type userResolver struct {
-	apiProvider  *provider.ApiProvider
+	apiProvider  conversationsProvider
 	ctx          context.Context
 	usersMap     *provider.UsersCache
 	attemptedIDs map[string]bool
